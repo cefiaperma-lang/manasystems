@@ -1,0 +1,9 @@
+{
+  "appId": "fr.cefia.manasystems",
+  "appName": "ManaSystems",
+  "webDir": "www",
+  "server": { "androidScheme": "https" },
+  "plugins": {
+    "LocalNotifications": { "iconColor": "#F06D27" }
+  }
+}

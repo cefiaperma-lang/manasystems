@@ -1,0 +1,90 @@
+name: Construire ManaSystems
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Installer les dépendances
+        run: npm install --no-audit --no-fund
+
+      - name: Préparer l'application web
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          PC_TEL: ${{ secrets.PC_TEL }}
+        run: node scripts/vendor.js
+
+      - name: Clé de signature (pour que les mises à jour s'installent par-dessus)
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          mkdir -p ~/.android
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+            echo "Clé de signature chargée."
+          else
+            echo "::warning::Secret ANDROID_KEYSTORE_B64 absent : chaque version aura une signature différente."
+          fi
+
+      - name: Créer le projet Android
+        run: |
+          npx cap add android
+          node scripts/patch-android.js
+          npx capacitor-assets generate --android --iconBackgroundColor '#ffffff' --splashBackgroundColor '#ffffff' || echo "::warning::Icônes par défaut utilisées"
+          npx cap sync android
+
+      - name: Compiler l'APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../ManaSystems.apk
+
+      - name: Publier l'APK (page Releases)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.${{ github.run_number }}
+          name: ManaSystems v1.${{ github.run_number }}
+          body: "Application Android ManaSystems. Téléchargez ManaSystems.apk ci-dessous et installez-le sur le téléphone."
+          files: ManaSystems.apk
+          make_latest: true
+
+      - name: Préparer le site web
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: www
+
+  deploy-web:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

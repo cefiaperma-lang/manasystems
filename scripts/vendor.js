@@ -23,3 +23,26 @@ if (url && key) {
     `window.CONFIG = ${JSON.stringify({ SUPABASE_URL: url.trim(), SUPABASE_ANON_KEY: key.trim(), PC_TEL: tel.trim() })};\n`);
   console.log('config.js écrit depuis les secrets GitHub');
 }
+// Icônes et écran de démarrage : générés depuis www/logo.jpg si le dossier assets est absent
+const assets = path.join(root, 'assets');
+if (!fs.existsSync(path.join(assets, 'icon-only.png'))) {
+  let sharp = null;
+  try { sharp = require('sharp'); } catch (e) { console.log('sharp indisponible : icônes par défaut'); }
+  if (sharp) {
+    fs.mkdirSync(assets, { recursive: true });
+    const logo = path.join(root, 'www', 'logo.jpg');
+    const white = { r: 255, g: 255, b: 255, alpha: 1 };
+    const mk = async (size, pad, file) => {
+      const inner = Math.round(size * (1 - 2 * pad));
+      const img = await sharp(logo).resize(inner, inner, { fit: 'contain', background: white }).toBuffer();
+      await sharp({ create: { width: size, height: size, channels: 4, background: white } })
+        .composite([{ input: img, gravity: 'center' }]).png().toFile(path.join(assets, file));
+    };
+    Promise.all([
+      mk(1024, 0.12, 'icon-only.png'),
+      mk(1024, 0.26, 'icon-foreground.png'),
+      sharp({ create: { width: 1024, height: 1024, channels: 4, background: white } }).png().toFile(path.join(assets, 'icon-background.png')),
+      mk(2732, 0.3, 'splash.png'),
+    ]).then(() => console.log('icônes générées depuis le logo')).catch((e) => console.log('icônes non générées :', e.message));
+  }
+}

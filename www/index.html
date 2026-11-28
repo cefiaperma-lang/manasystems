@@ -9,6 +9,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@600;700;800&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="vendor/leaflet.css">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -21,7 +22,7 @@
     <div class="hdbtn"><span class="net" id="net">En ligne</span><span class="who" id="who"></span><button class="btn sosbtn sm" id="sosBtn" data-act="sos" hidden>ALERTE</button><button class="btn ghost sm" data-act="logout">Déconnexion</button></div>
   </div>
   <div class="navbar"><nav id="nav" aria-label="Modules">
-    <a href="#tableau">Tableau de bord</a><a href="#main-courante">Main courante</a><a href="#rapports">Rapports</a><a href="#planning">Planning</a><a href="#clients">Clients, sites et agents</a><a href="#facturation">Facturation</a><a href="#utilisateurs">Utilisateurs</a>
+    <a href="#tableau">Tableau de bord</a><a href="#interventions">Interventions</a><a href="#carte">Carte</a><a href="#main-courante">Main courante</a><a href="#rapports">Rapports</a><a href="#planning">Planning</a><a href="#clients">Clients, sites et agents</a><a href="#facturation">Facturation</a><a href="#utilisateurs">Utilisateurs</a>
   </nav></div>
 </header>
 <div id="sos"></div>
@@ -31,6 +32,7 @@
 <div class="toast" id="toast" hidden role="status"></div>
 <script src="vendor/supabase.js"></script>
 <script src="vendor/jspdf.umd.min.js"></script>
+<script src="vendor/leaflet.js"></script>
 <script src="config.js"></script>
 <script src="app.js"></script>
 </body>

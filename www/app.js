@@ -28,7 +28,7 @@ new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:no
 const CFG=window.CONFIG||{};
 const configured=CFG.SUPABASE_URL&&!/VOTRE-PROJET/.test(CFG.SUPABASE_URL);
 const sb=configured&&window.supabase?window.supabase.createClient(CFG.SUPABASE_URL,CFG.SUPABASE_ANON_KEY,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:false}}):null;
-let S={agents:[],clients:[],sites:[],missions:[],logs:[],reports:[],invoices:[],alerts:[],profiles:[],positions:[],done:{}};
+let S={interventions:[],partners:[],agents:[],clients:[],sites:[],missions:[],logs:[],reports:[],invoices:[],alerts:[],profiles:[],positions:[],done:{}};
 let F={site:'',q:'',week:monday(today),month,rq:''};
 let uid=null,ME=null,ROLE='en_attente',myAgent='',pending=false,channel=null;
 const ROLEL={admin:'Administrateur',exploitant:'Exploitant',agent:'Agent',en_attente:'En attente'};
@@ -41,11 +41,11 @@ const pname=id=>by(S.profiles,id).fullName||by(S.profiles,id).email||'';
 
 /* ---------- conversion base <-> application ---------- */
 const SP={start:'start_t',end:'end_t',by:'created_by'},RS={start_t:'start',end_t:'end',created_by:'by'};
-const TS={logs:['ts','createdAt'],occ:['t'],invoices:['date'],alerts:['ts','handledAt'],positions:['ts'],reports:['createdAt']};
+const TS={interventions:['alarmAt','plannedAt','assignedAt','enRouteAt','onSiteAt','doneAt','closedAt','createdAt'],logs:['ts','createdAt'],occ:['t'],invoices:['date'],alerts:['ts','handledAt'],positions:['ts'],reports:['createdAt']};
 const LOC={reports:['alarm','arrival','depart']};
 const snake=k=>SP[k]||k.replace(/[A-Z]/g,c=>'_'+c.toLowerCase());
 const camel=k=>RS[k]||k.replace(/_([a-z])/g,(_,c)=>c.toUpperCase());
-function toDB(t,o){const r={};for(const[k,v]of Object.entries(o)){if(v===undefined||k==='createdAt')continue;let x=v;
+function toDB(t,o){const r={};for(const[k,v]of Object.entries(o)){if(v===undefined||k==='createdAt'||(k==='num'&&!v))continue;let x=v;
   if((TS[t]||[]).includes(k))x=v===''||v==null?null:new Date(v).toISOString();
   else if((LOC[t]||[]).includes(k))x=v?new Date(v).toISOString():null;
   else if(v==='')x=null;r[snake(k)]=x}return r}
@@ -84,6 +84,8 @@ async function loadAll(){if(!sb||!uid)return;
     occ:sb.from('occ').select('*').gte('date',ymd(addD(new Date(),-62))),logs:sb.from('logs').select('*').order('ts',{ascending:false}).limit(2000),
     reports:sb.from('reports').select('*').order('alarm',{ascending:false}).limit(1000),alerts:sb.from('alerts').select('*').order('ts',{ascending:false}).limit(50)};
   if(isA()){q.clients=sb.from('clients').select('*').order('name');q.profiles=sb.from('profiles').select('*').order('created_at');q.positions=sb.from('positions').select('*').gte('ts',new Date(Date.now()-864e5).toISOString()).order('ts',{ascending:false}).limit(500)}
+  q.interventions=sb.from('interventions').select('*').order('created_at',{ascending:false}).limit(500);
+  if(isA())q.partners=sb.from('partners').select('*').order('name');
   if(isBoss())q.invoices=sb.from('invoices').select('*').order('num');
   let ok=true;
   await Promise.all(Object.entries(q).map(async([t,qq])=>{const{data,error}=await qq;if(error){ok=false;return}const rows=data.map(r=>fromDB(t,r));if(t==='occ')S.done=Object.fromEntries(rows.map(x=>[x.key,x]));else S[t]=rows}));
@@ -91,7 +93,8 @@ async function loadAll(){if(!sb||!uid)return;
 function subscribe(){if(!sb||channel)return;
   channel=sb.channel('ms-db').on('postgres_changes',{event:'*',schema:'public'},p=>{const t=p.table;if(!(t in S)&&t!=='occ')return;
     if(p.eventType==='DELETE'){const id=p.old&&(p.old.id??p.old.key);if(t==='occ')delete S.done[id];else S[t]=S[t].filter(x=>x.id!==id)}
-    else{const o=fromDB(t,p.new);if(t==='occ')S.done[o.key]=o;else{const i=S[t].findIndex(x=>x.id===o.id);if(i>=0)S[t][i]=o;else S[t].push(o)}
+    else{const o=fromDB(t,p.new);if(t==='interventions'){const prev=by(S.interventions,o.id);if(ROLE==='agent'&&o.agentId===myAgent&&o.status==='affectee'&&prev.status!=='affectee')notifyAssign(o);if(isA()&&p.eventType==='INSERT'&&o.status==='non_affectee')beep()}
+      if(t==='occ')S.done[o.key]=o;else{const i=S[t].findIndex(x=>x.id===o.id);if(i>=0)S[t][i]=o;else S[t].push(o)}
       if(t==='alerts'&&p.eventType==='INSERT'&&isA()&&!o.handledAt)beep();
       if(t==='profiles'&&o.id===uid&&o.role!==ROLE){location.reload();return}}
     soft()}).subscribe()}
@@ -172,7 +175,8 @@ async function pdfInv(i){const c=client(i.clientId);
 /* ---------- alertes ---------- */
 function alerts(){const a=[],occ=occurrences(today,today).filter(o=>ROLE!=='agent'||o.m.agentId===myAgent);
   for(const o of occ)if(live(o)==='en retard')a.push(['late','Mission non démarrée',`${o.m.start} · ${o.m.type} · ${site(o.m.siteId).name||''} · ${agent(o.m.agentId).name||'non affecté'}`,'#planning']);
-  if(isA()){const v=S.reports.filter(r=>r.status==='à valider').length,b=S.reports.filter(r=>r.status==='brouillon').length;
+  if(isA()){const un=S.interventions.filter(i=>i.status==='non_affectee').length;if(un)a.push(['late','Interventions non affectées',`${un} intervention(s) attendent un agent`,'#interventions']);
+    const v=S.reports.filter(r=>r.status==='à valider').length,b=S.reports.filter(r=>r.status==='brouillon').length;
     if(v)a.push(['late','Rapports à valider',`${v} rapport(s) soumis par les agents`,'#rapports']);if(b)a.push(['','Rapports en brouillon',`${b} rapport(s) non envoyé(s)`,'#rapports']);
     for(const g of S.agents){const c=cardState(g);if(c)a.push(['late',`Carte CNAPS ${c}`,`${g.name} · ${D(g.cardExp).toLocaleDateString('fr-FR')}`,'#clients'])}
     const cf=conflicts(monday(today),ymd(addD(D(monday(today)),13))).size;if(cf)a.push(['late','Conflits de planning',`${cf} mission(s) qui se chevauchent sur 2 semaines`,'#planning']);
@@ -184,8 +188,71 @@ function sosBar(){const el=$('#sos');if(!el)return;if(!isA()){el.innerHTML='';re
   const open=S.alerts.filter(a=>!a.handledAt).sort((a,b)=>b.ts-a.ts);
   el.innerHTML=open.map(a=>`<div class="sos"><strong>ALERTE ${esc(a.kind||'PTI')}</strong><span>${esc(agent(a.agentId).name||pname(a.userId)||'Agent')} · ${esc(fT(a.ts))}</span>${a.lat!==''&&a.lat!=null?`<a href="${esc(mapUrl(a.lat,a.lng))}" target="_blank" rel="noopener">Voir la position</a>`:'<span>position inconnue</span>'}<span class="sp" style="flex:1"></span><button class="btn sm" data-act="handleAlert" data-id="${esc(a.id)}">Prendre en charge</button></div>`).join('')}
 
-/* ---------- vues ---------- */
 const V={};
+/* ---------- interventions ---------- */
+const IST={non_affectee:['1 · Non affectée','late'],affectee:['2 · Affectée',''],en_route:['3 · En route','cours'],sur_place:['4 · Sur place','cours'],terminee:['5 · Rapport rédigé','sent'],cloturee:['6 · Clôturée','done'],annulee:['Annulée','done']};
+const OPEN=['non_affectee','affectee','en_route','sur_place','terminee'];
+const MOTIFS=['Intrusion','Alarme technique','Incendie','Agression / appel d’urgence','Défaut secteur','Autoprotection','Absence de test cyclique','Levée de doute vidéo','Ouverture / fermeture de site','Ronde de sécurité','Autre'];
+const MOTIFS_T=['Dépannage','Maintenance préventive','Installation','Remplacement de matériel','Contrôle','Autre'];
+const tms=v=>typeof v==='number'?v:v?Date.parse(v):null;
+const iStart=i=>tms(i.alarmAt)||tms(i.plannedAt)||tms(i.createdAt)||Date.now();
+const iArr=i=>{const a=tms(i.onSiteAt);return Math.max(0,Math.round(((a||Date.now())-iStart(i))/6e4))};
+const iLate=i=>{const mx=+site(i.siteId).maxArrival||0;return mx>0&&!i.onSiteAt&&OPEN.includes(i.status)&&iArr(i)>mx};
+const iChip=i=>`<span class="chip ${IST[i.status]?.[1]||''}">${esc(IST[i.status]?.[0]||i.status)}</span>`;
+const fmtMin=m=>m<60?`${m} min`:`${Math.floor(m/60)} h ${pad(m%60)}`;
+const tele=s=>String(s.teletrans||'').split(/[,;\n]/).map(x=>x.trim()).filter(Boolean);
+function contactsOf(s){return String(s.contacts||'').split('\n').map(l=>l.split('|').map(x=>x.trim())).filter(a=>a[0]).map(([name,tel,email,rep])=>({name,tel:tel||'',email:email||'',rep:/^(o|oui|y|yes|x|1)/i.test(rep||'')}))}
+const ROLEN={inst:'Installateur',tls:'Télésurveilleur (TLS)',guard:'Gardiennage responsable',client:'Client final'};
+function recipients(siteId){const s=site(siteId),out=new Set(),c=client(s.clientId);if(c.email)out.add(c.email);
+  const r=s.roles||{};for(const k in ROLEN){const x=r[k];if(x&&x.id&&x.rep){const pa=by(S.partners,x.id);if(pa.email)out.add(pa.email)}}
+  for(const ct of contactsOf(s))if(ct.rep&&ct.email)out.add(ct.email);return[...out]}
+function notifyAssign(i){beep();toast(`Nouvelle intervention : ${site(i.siteId).name||''}`);const LN=plug('LocalNotifications');
+  if(LN)LN.schedule({notifications:[{id:Math.floor(Math.random()*1e6)+1000,title:'Nouvelle intervention',body:`${i.motif||''} · ${site(i.siteId).name||''}`,schedule:{at:new Date(Date.now()+500)}}]}).catch(()=>{})}
+function intRow(i){const s=site(i.siteId),late=iLate(i),own=isA()||i.agentId===myAgent;
+  return `<tr class="click" data-act="viewInt" data-id="${esc(i.id)}" tabindex="0"><td>${iChip(i)}</td><td class="n" style="${late?'color:var(--sigt);font-weight:700':''}">${OPEN.includes(i.status)||i.onSiteAt?esc(fmtMin(iArr(i))):'–'}${late?' ⚠':''}</td><td>${esc(i.num||'…')}</td><td>${esc(tele(s).join(', ')||'–')}</td><td>${esc(s.name||'Site')}</td><td>${esc(client(s.clientId).name||'')}</td><td>${esc(i.motif||'')}</td><td>${esc(agent(i.agentId).name||'–')}</td></tr>`}
+V.interventions=()=>{const k=F.ik||'alarme',st=F.ist||'open';
+  let list=S.interventions.filter(i=>(i.kind||'alarme')===k);
+  list=st==='open'?list.filter(i=>OPEN.includes(i.status)):st==='done'?list.filter(i=>!OPEN.includes(i.status)):list;
+  list.sort((a,b)=>st==='open'?(OPEN.indexOf(a.status)-OPEN.indexOf(b.status))||iStart(a)-iStart(b):iStart(b)-iStart(a));
+  const nOpen=S.interventions.filter(i=>OPEN.includes(i.status)).length,nLate=S.interventions.filter(iLate).length;
+  return `<div class="head"><div><h1>${k==='alarme'?'Interventions sur alarme':'Interventions techniques'}</h1><p>${nOpen} en cours${nLate?` · <strong style="color:var(--sigt)">${nLate} hors délai d’arrivée</strong>`:''} · mise à jour en direct</p></div><span class="sp"></span>${isA()?`<button class="btn" data-act="newInt" data-id="${k}">${k==='alarme'?'Lancer une intervention':'Planifier une intervention technique'}</button>`:''}</div>
+  <div class="bar"><select data-f="ik" aria-label="Type"><option value="alarme" ${k==='alarme'?'selected':''}>Sur alarme</option><option value="technique" ${k==='technique'?'selected':''}>Techniques</option></select><select data-f="ist" aria-label="Statut"><option value="open" ${st==='open'?'selected':''}>En cours</option><option value="done" ${st==='done'?'selected':''}>Clôturées et annulées</option><option value="all" ${st==='all'?'selected':''}>Toutes</option></select></div>
+  <div class="card"><table class="stack"><thead><tr><th>Statut</th><th class="n">Temps</th><th>N°</th><th>Télétransmetteur</th><th>Site</th><th>Client</th><th>Motif</th><th>Agent</th></tr></thead><tbody>${list.map(intRow).join('')||'<tr><td colspan="8" class="empty">Aucune intervention.</td></tr>'}</tbody></table></div>
+  <p class="meta">Le temps compte depuis la réception de l’alarme (ou l’heure planifiée) jusqu’à l’arrivée sur site. ⚠ = délai maximal d’arrivée du site dépassé.</p>`};
+function viewInt(id){const i=by(S.interventions,id);if(!i.id)return;const s=site(i.siteId),c=client(s.clientId),own=isA()||i.agentId===myAgent,r=s.roles||{};
+  const sh=t=>new Date(t).toLocaleString('fr-FR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}),step=(lbl,t)=>`<div class="ptl"><span>${lbl}</span><span class="sp"></span>${t?`<strong style="white-space:nowrap">${esc(sh(t))}</strong>`:'<span class="meta">—</span>'}</div>`;
+  const docs=Array.isArray(s.docs)?s.docs:[];
+  let btns='';
+  if(isA()){if(OPEN.includes(i.status))btns+=`<button class="btn ghost" data-act="assignInt" data-id="${esc(i.id)}">${i.agentId?'Réaffecter':'Affecter un agent'}</button>`;
+    if(i.status!=='cloturee'&&i.status!=='annulee')btns+=`<button class="btn ghost danger" data-act="cancelInt" data-id="${esc(i.id)}">Annuler</button>`;}
+  if(canW()&&own&&(i.agentId===myAgent||isA())){if(i.status==='affectee')btns+=`<button class="btn big" data-act="goInt" data-id="${esc(i.id)}">Je pars</button>`;
+    if(i.status==='en_route'||i.status==='affectee')btns+=`<button class="btn big" data-act="onsiteInt" data-id="${esc(i.id)}">Je suis sur place</button>`;
+    if(i.status==='sur_place')btns+=`<button class="btn big sig" data-act="doneInt" data-id="${esc(i.id)}">Terminer : rédiger le rapport</button>`}
+  if(isA()&&i.status==='terminee')btns+=`<button class="btn" data-act="closeInt" data-id="${esc(i.id)}">Clôturer</button>`;
+  $('#dlg').innerHTML=`<div class="acts"><h2>N° ${esc(i.num||'…')} · ${esc(s.name||'Site')}</h2><span class="sp"></span>${iChip(i)}</div>
+  <p class="meta">${esc(i.kind==='technique'?'Intervention technique':'Intervention sur alarme')} · ${esc(i.motif||'')}${i.orderRef?' · réf. '+esc(i.orderRef):''}</p>
+  ${i.memos?`<p class="txt"><strong>Mémos :</strong> ${esc(i.memos)}</p>`:''}
+  ${btns?`<div class="acts" style="margin:12px 0">${btns}</div>`:''}
+  <h3 style="margin-top:12px">Déroulé</h3><div>${step(i.kind==='technique'?'Planifiée pour':'Alarme reçue du TLS',i.alarmAt||i.plannedAt)}${step('Créée',i.createdAt)}${step('Affectée à '+esc(agent(i.agentId).name||'—'),i.assignedAt)}${step('En route',i.enRouteAt)}${step('Sur place'+(i.onSiteAt?` (délai ${fmtMin(iArr(i))})`:''),i.onSiteAt)}${step('Rapport rédigé',i.doneAt)}${step('Clôturée',i.closedAt)}</div>
+  ${+s.maxArrival?`<p class="meta">Délai maximal d’arrivée du site : ${esc(s.maxArrival)} min${iLate(i)?' – <strong style="color:var(--sigt)">dépassé</strong>':''}</p>`:''}
+  <h3 style="margin-top:12px">Site</h3><dl><dt>Adresse</dt><dd>${esc(s.address||'–')}${s.lat!==''&&s.lat!=null?` · <a href="${esc(mapUrl(s.lat,s.lng))}" target="_blank" rel="noopener">itinéraire</a>`:''}</dd><dt>Télétransmetteur</dt><dd>${esc(tele(s).join(', ')||'–')}</dd>${c.name?`<dt>Client</dt><dd>${esc(c.name)}</dd>`:''}<dt>Moyens d’accès</dt><dd>${esc(s.access||'–')}</dd><dt>Issues</dt><dd>${esc(s.issues||'–')}</dd><dt>Rondes</dt><dd>${s.rondeExt?'Extérieure':''}${s.rondeExt&&s.rondeInt?' · ':''}${s.rondeInt?'Intérieure (moyen d’accès obligatoire)':''}${!s.rondeExt&&!s.rondeInt?'–':''}</dd><dt>Consignes</dt><dd>${esc(s.rules||'–')}</dd>
+  ${contactsOf(s).length?`<dt>Contacts</dt><dd>${contactsOf(s).map(ct=>`${esc(ct.name)}${ct.tel?` · <a href="tel:${esc(ct.tel.replace(/\s/g,''))}">${esc(ct.tel)}</a>`:''}`).join('<br>')}</dd>`:''}
+  ${isA()?Object.entries(ROLEN).filter(([k])=>r[k]&&r[k].id).map(([k,l])=>`<dt>${esc(l)}</dt><dd>${esc(by(S.partners,r[k].id).name||'')}${r[k].rep?' (reçoit les rapports)':''}</dd>`).join(''):''}</dl>
+  ${docs.length?`<div style="display:flex;gap:8px;flex-wrap:wrap">${docs.map(d=>`<img class="ph" style="max-width:140px" src="${esc(d)}" alt="Photo de reconnaissance">`).join('')}</div>`:''}
+  ${i.reportId?`<p><a href="#" data-act="viewRep" data-id="${esc(i.reportId)}">Voir le rapport d’intervention →</a></p>`:''}
+  <div class="acts" style="margin-top:16px"><span class="sp"></span><button class="btn ghost" data-act="close">Fermer</button></div>`;open()}
+function intLog(i,txt,p){upsert('logs',{siteId:i.siteId||'',agentId:i.agentId||myAgent||'',ts:Date.now(),cat:'Intervention',text:`Intervention n° ${i.num||''} (${i.motif||''}) – ${txt}`,lat:p?p.lat:'',lng:p?p.lng:''})}
+const intF=k=>[{k:'siteId',l:'Site',t:'sel',o:()=>S.sites.map(s=>[s.id,`${s.name}${tele(s).length?' · '+tele(s).join(', '):''}${s.address?' · '+s.address:''}`])},{k:'motif',l:'Motif',t:'sel',o:list(k==='alarme'?MOTIFS:MOTIFS_T),pair:{k:'orderRef',l:'Réf. commande / intervention'}},
+  {k:k==='alarme'?'alarmAt':'plannedAt',l:k==='alarme'?'Réception de l’alarme par le TLS':'Date et heure prévues',t:'datetime-local',req:1,pair:{k:'agentId',l:'Agent (facultatif)',t:'sel',o:()=>[['','Non affectée'],...agO()]}},{k:'memos',l:'Mémos',t:'area'}];
+let mapObj=null,mapLayer=null,onMap=false;
+V.carte=()=>`<div class="head"><div><h1>Carte en direct</h1><p><span class="chip">● Sites</span> <span class="chip late">● Interventions en cours</span> <span class="chip sent">● Agents (dernière position, 24 h)</span></p></div></div><div id="map" style="height:68vh;border-radius:14px;border:1px solid var(--line)"></div>${window.L?'':'<p class="empty">La carte nécessite une connexion internet.</p>'}`;
+function drawMap(){if(!window.L||!$('#map'))return;if(!mapObj||!document.body.contains(mapObj.getContainer())){mapObj=L.map('map').setView([48.86,2.35],10);L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'}).addTo(mapObj);mapLayer=L.layerGroup().addTo(mapObj)}
+  mapLayer.clearLayers();const pts2=[],num=v=>v!==''&&v!=null&&!isNaN(+v);
+  for(const s of S.sites)if(num(s.lat)){pts2.push([+s.lat,+s.lng]);L.circleMarker([+s.lat,+s.lng],{radius:6,color:'#22428b',fillOpacity:.6}).bindPopup(esc(s.name)).addTo(mapLayer)}
+  for(const i of S.interventions.filter(x=>OPEN.includes(x.status))){const s=site(i.siteId);if(num(s.lat))L.circleMarker([+s.lat,+s.lng],{radius:12,color:'#f06d27',weight:3,fillOpacity:.35}).bindPopup(`N° ${esc(i.num||'')} · ${esc(i.motif||'')}<br>${esc(s.name||'')}<br>${esc(IST[i.status]?.[0]||'')} · ${esc(agent(i.agentId).name||'non affectée')}`).addTo(mapLayer)}
+  const seen=new Set();for(const p of [...S.positions].sort((a,b)=>b.ts-a.ts)){if(seen.has(p.agentId))continue;seen.add(p.agentId);pts2.push([+p.lat,+p.lng]);L.circleMarker([+p.lat,+p.lng],{radius:8,color:'#137a4f',fillOpacity:.8}).bindPopup(`${esc(agent(p.agentId).name||'Agent')} · ${esc(fT(p.ts))}`).addTo(mapLayer)}
+  if(pts2.length&&!mapObj._fitted){mapObj.fitBounds(pts2,{padding:[30,30],maxZoom:14});mapObj._fitted=1}setTimeout(()=>mapObj.invalidateSize(),50)}
+/* ---------- vues ---------- */
 V.tableau=()=>{
   const all=occurrences(today,today),occ=ROLE==='agent'?all.filter(o=>o.m.agentId===myAgent):all,late=occ.filter(o=>live(o)==='en retard').length;
   const drafts=S.reports.filter(r=>r.status!=='envoyé').length,al=alerts();
@@ -198,10 +265,12 @@ V.tableau=()=>{
   ${ROLE==='agent'?`<section class="card alerts"><div class="acts"><div><h2>Alerte travailleur isolé</h2><p class="meta">En cas de danger, déclenchez l’alerte : le PC reçoit votre position.</p></div><span class="sp"></span><button class="btn sosbtn big" data-act="sos">DÉCLENCHER L’ALERTE</button></div></section>`:''}
   <div class="kpis">
     <div class="card kpi ${late?'alert':''}"><span>Missions du jour</span><b>${occ.length}</b><span>${occ.filter(o=>status(o)==='en cours').length} en cours${late?` · <strong style="color:var(--sigt)">${late} non démarrée(s)</strong>`:''}</span></div>
+    <div class="card kpi ${S.interventions.some(iLate)?'alert':''}"><span>Interventions en cours</span><b>${S.interventions.filter(i=>OPEN.includes(i.status)&&(ROLE!=='agent'||i.agentId===myAgent)).length}</b><span>${S.interventions.filter(iLate).length} hors délai</span></div>
     <div class="card kpi"><span>Main courante, 24 h</span><b>${S.logs.filter(l=>Date.now()-l.ts<864e5).length}</b><span>entrées horodatées</span></div>
     <div class="card kpi ${drafts?'alert':''}"><span>Interventions ce mois</span><b>${S.reports.filter(r=>(r.alarm||'').slice(0,7)===month).length}</b><span>${drafts} rapport(s) à envoyer</span></div>
     ${isBoss()?`<div class="card kpi"><span>Réalisé ce mois</span><b>${eur(ca)}</b><span>HT, à facturer</span></div>`:''}
   </div>
+  ${(()=>{const oi=S.interventions.filter(i=>OPEN.includes(i.status)&&(ROLE!=='agent'||i.agentId===myAgent));return oi.length?`<section class="card alerts"><div class="acts"><h2>Interventions en cours</h2><span class="sp"></span><a href="#interventions">Tout voir →</a></div><table class="stack"><thead><tr><th>Statut</th><th class="n">Temps</th><th>N°</th><th>Télétransmetteur</th><th>Site</th><th>Client</th><th>Motif</th><th>Agent</th></tr></thead><tbody>${oi.sort((a,b)=>iStart(a)-iStart(b)).map(intRow).join('')}</tbody></table></section>`:''})()}
   ${al.length?`<section class="card alerts"><h2>À traiter</h2>${al.map(([c,t,d,href])=>`<a class="alrow" href="${href}"><span class="chip ${c}">${esc(t)}</span><span>${esc(d)}</span></a>`).join('')}</section>`:''}
   ${onDuty.length?`<section class="card alerts"><h2>Agents en service</h2>${onDuty.map(o=>{const p=lastPos(o.m.agentId);return `<div class="alrow"><strong>${esc(agent(o.m.agentId).name||'')}</strong><span>${esc(o.m.type)} · ${esc(site(o.m.siteId).name||'')} · depuis ${esc(fT(S.done[o.key].t))}</span>${p?`<a href="${esc(mapUrl(p.lat,p.lng))}" target="_blank" rel="noopener">position à ${esc(fT(p.ts))}</a>`:'<span class="meta">pas de position</span>'}</div>`}).join('')}</section>`:''}
   <div class="cols"><section class="card"><h2>Missions du jour</h2>${occ.length?occ.map(missionRow).join(''):'<p class="empty">Aucune mission aujourd’hui.</p>'}</section>
@@ -237,7 +306,9 @@ V.planning=()=>{const ws=F.week,days=[...Array(7)].map((_,i)=>ymd(addD(D(ws),i))
 V.clients=()=>`<div class="head"><div><h1>Clients, sites et agents</h1><p>Fiches clients et tarifs, sites (accès, consignes, points de ronde, position GPS), fiches agents.</p></div><span class="sp"></span><div class="acts"><button class="btn ghost" data-act="newAg">Nouvel agent</button><button class="btn ghost" data-act="newSite">Nouveau site</button><button class="btn" data-act="newCli">Nouveau client</button></div></div>
   <div class="grid2">${S.clients.length?'':'<p class="empty">Aucun client pour l’instant. Commencez par « Nouveau client ».</p>'}${S.clients.map(c=>`<section class="card"><div class="acts"><h2>${esc(c.name)}</h2><span class="sp"></span><button class="btn ghost sm" data-act="editCli" data-id="${esc(c.id)}">Modifier</button></div>
   <p class="meta">${esc(c.contact)}<br>${esc(c.email)}<br>Tarif ${esc(eur(c.rate))}/h · intervention ${esc(eur(c.fee))}${+c.majNuit||+c.majDim?`<br>Majorations : nuit +${esc(+c.majNuit||0)} %, dimanche +${esc(+c.majDim||0)} %`:''}</p>
-  ${S.sites.filter(s=>s.clientId===c.id).map(s=>`<div class="site"><div class="acts"><h3>${esc(s.name)}</h3><span class="sp"></span><button class="btn ghost sm" data-act="sitePos" data-id="${esc(s.id)}">Enregistrer ma position</button><button class="btn ghost sm" data-act="editSite" data-id="${esc(s.id)}">Modifier</button></div><div class="meta">${esc(s.address)}${s.lat!==''&&s.lat!=null?` · <a href="${esc(mapUrl(s.lat,s.lng))}" target="_blank" rel="noopener">position GPS</a>`:' · position GPS non renseignée'}</div><dl><dt>Moyens d’accès</dt><dd>${esc(s.access||'–')}</dd><dt>Consignes</dt><dd>${esc(s.rules||'–')}</dd><dt>Points de ronde</dt><dd>${pts(s).length?esc(pts(s).join(' · ')):'–'}</dd></dl></div>`).join('')||'<p class="empty">Aucun site.</p>'}</section>`).join('')}</div>
+  ${S.sites.filter(s=>s.clientId===c.id).map(s=>`<div class="site"><div class="acts"><h3>${esc(s.name)}</h3><span class="sp"></span><button class="btn ghost sm" data-act="sitePos" data-id="${esc(s.id)}">Enregistrer ma position</button><button class="btn ghost sm" data-act="editSite" data-id="${esc(s.id)}">Modifier</button></div><div class="meta">${esc(s.address)}${s.lat!==''&&s.lat!=null?` · <a href="${esc(mapUrl(s.lat,s.lng))}" target="_blank" rel="noopener">position GPS</a>`:' · position GPS non renseignée'}</div><dl><dt>Moyens d’accès</dt><dd>${esc(s.access||'–')}</dd><dt>Consignes</dt><dd>${esc(s.rules||'–')}</dd><dt>Points de ronde</dt><dd>${pts(s).length?esc(pts(s).join(' · ')):'–'}</dd>${tele(s).length?`<dt>Télétransmetteur</dt><dd>${esc(tele(s).join(', '))}</dd>`:''}${+s.maxArrival?`<dt>Délai max d’arrivée</dt><dd>${esc(s.maxArrival)} min</dd>`:''}<dt>Rapports envoyés à</dt><dd>${esc(recipients(s.id).join(', ')||'–')}</dd></dl></div>`).join('')||'<p class="empty">Aucun site.</p>'}</section>`).join('')}</div>
+  <section class="card" style="margin-top:16px"><div class="acts"><h2>Sociétés partenaires</h2><span class="sp"></span><button class="btn ghost sm" data-act="newPar">Nouvelle société</button></div>
+  <table class="stack"><thead><tr><th>Société</th><th>Rôle</th><th>E-mail</th><th>Téléphone</th><th></th></tr></thead><tbody>${S.partners.map(p=>`<tr><td>${esc(p.name)}</td><td>${esc(p.kind||'–')}</td><td>${esc(p.email||'–')}</td><td>${esc(p.phone||'–')}</td><td class="n"><button class="btn ghost sm" data-act="editPar" data-id="${esc(p.id)}">Modifier</button></td></tr>`).join('')||'<tr><td colspan="5" class="empty">Aucune société partenaire.</td></tr>'}</tbody></table></section>
   <section class="card" style="margin-top:16px"><h2>Agents</h2>
   <table class="stack"><thead><tr><th>Nom</th><th>Téléphone</th><th>Carte CNAPS</th><th>Expiration</th><th>Qualifications</th><th></th></tr></thead><tbody>${S.agents.map(a=>`<tr><td>${esc(a.name)}</td><td>${esc(a.phone)}</td><td>${esc(a.card||'–')}</td><td>${a.cardExp?esc(D(a.cardExp).toLocaleDateString('fr-FR')):'–'} ${cardState(a)?`<span class="chip late">${esc(cardState(a))}</span>`:''}</td><td>${esc(a.quals||'–')}</td><td class="n"><button class="btn ghost sm" data-act="editAg" data-id="${esc(a.id)}">Modifier</button></td></tr>`).join('')||'<tr><td colspan="6" class="empty">Aucun agent.</td></tr>'}</tbody></table></section>`;
 V.facturation=()=>{const pre=S.clients.map(c=>({c,...compute(c.id,F.month)})),inv=[...S.invoices].sort((a,b)=>b.num.localeCompare(a.num));
@@ -263,6 +334,7 @@ function field(f,v){const id='f_'+f.k,rq=f.req?'required':'',L=esc(f.l);
   if(f.t==='sel')return `<label for="${id}">${L}<select id="${id}" name="${f.k}" ${rq}>${f.o().map(([a,b])=>`<option value="${esc(a)}" ${a===v?'selected':''}>${esc(b)}</option>`).join('')}</select></label>`;
   if(f.t==='area')return `<label for="${id}">${L}<textarea id="${id}" name="${f.k}" ${rq}>${esc(v)}</textarea></label>`;
   if(f.t==='check')return `<label class="ck"><input type="checkbox" id="${id}" name="${f.k}" ${v?'checked':''}>${L}</label>`;
+  if(f.t==='photos')return `<label for="${id}">${L}<input type="file" accept="image/*" multiple id="${id}" name="${f.k}"><span class="meta">6 photos au maximum par site.</span></label>`;
   if(f.t==='photo')return `<label for="${id}">${L}<input type="file" accept="image/*" capture="environment" id="${id}" name="${f.k}">${v?'<span class="meta">Une photo est déjà jointe ; en choisir une autre la remplace.</span>':''}</label>`;
   return `<label for="${id}">${L}<input id="${id}" name="${f.k}" type="${f.t==='num'?'number" step="any':f.t||'text'}" value="${esc(v??'')}" ${rq}></label>`}
 let onDel=null;
@@ -271,11 +343,11 @@ function openForm(title,fields,data,onSave,delFn){
   $('#dlg').innerHTML=`<h2>${esc(title)}</h2><form id="frm">${rows.join('')}<div class="acts">${delFn?'<button type="button" class="btn ghost danger" data-act="fdel">Supprimer</button>':''}<span class="sp"></span><button type="button" class="btn ghost" data-act="close">Annuler</button><button class="btn">Enregistrer</button></div></form>`;
   onDel=delFn||null;open();const all=fields.flatMap(f=>f.pair?[f,f.pair]:[f]);
   $('#frm').onsubmit=async e=>{e.preventDefault();const fd=new FormData(e.target),o={};
-    for(const f of all){if(f.t==='photo'){const file=fd.get(f.k);o[f.k]=file&&file.size?await readPhoto(file):data[f.k]||''}else if(f.t==='check')o[f.k]=fd.has(f.k);else if(f.t==='num')o[f.k]=fd.get(f.k)===''?'':Number(fd.get(f.k));else o[f.k]=String(fd.get(f.k)||'').trim()}
+    for(const f of all){if(f.t==='photos'){o[f.k]=[];for(const file of fd.getAll(f.k))if(file&&file.size)o[f.k].push(await readPhoto(file))}else if(f.t==='photo'){const file=fd.get(f.k);o[f.k]=file&&file.size?await readPhoto(file):data[f.k]||''}else if(f.t==='check')o[f.k]=fd.has(f.k);else if(f.t==='num')o[f.k]=fd.get(f.k)===''?'':Number(fd.get(f.k));else o[f.k]=String(fd.get(f.k)||'').trim()}
     const msg=await onSave(o);close();render();toast(typeof msg==='string'&&msg?msg:'Enregistré')};
   setTimeout(()=>$('#dlg input,#dlg select,#dlg textarea')?.focus(),30)}
 function readPhoto(file){return new Promise(r=>{const img=new Image();img.onload=()=>{const k=Math.min(1,640/Math.max(img.width,img.height)),c=document.createElement('canvas');c.width=Math.round(img.width*k);c.height=Math.round(img.height*k);c.getContext('2d').drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(img.src);r(c.toDataURL('image/jpeg',.6))};img.onerror=()=>r('');img.src=URL.createObjectURL(file)})}
-const logF=[{k:'siteId',l:'Site',t:'sel',o:siteO,pair:{k:'agentId',l:'Agent',t:'sel',o:agO}},{k:'cat',l:'Catégorie',t:'sel',o:list(['Ronde','Prise de service','Fin de service','Anomalie','Visiteur','Consigne','Autre']),pair:{k:'when',l:'Date et heure',t:'datetime-local',req:1}},{k:'text',l:'Description',t:'area',req:1},{k:'photo',l:'Photo (facultatif)',t:'photo'}];
+const logF=[{k:'siteId',l:'Site',t:'sel',o:siteO,pair:{k:'agentId',l:'Agent',t:'sel',o:agO}},{k:'cat',l:'Catégorie',t:'sel',o:list(['Ronde','Prise de service','Fin de service','Intervention','Anomalie','Visiteur','Consigne','Autre']),pair:{k:'when',l:'Date et heure',t:'datetime-local',req:1}},{k:'text',l:'Description',t:'area',req:1},{k:'photo',l:'Photo (facultatif)',t:'photo'}];
 function logForm(l){openForm(l?'Corriger l’entrée':'Nouvelle entrée de main courante',logF,l?{...l,when:local(l.ts)}:{siteId:F.site||S.sites[0]?.id,agentId:myAgent||S.agents[0]?.id,cat:'Ronde',when:nowLocal()},async o=>{o.ts=new Date(o.when).getTime();delete o.when;
   if(l){upsert('logs',o,l.id);return}const p=await getPos();if(p){o.lat=p.lat;o.lng=p.lng}upsert('logs',o)},null)}
 const repF=[{k:'siteId',l:'Site',t:'sel',o:siteO,pair:{k:'agentId',l:'Agent',t:'sel',o:agO}},{k:'kind',l:'Type d’alarme',t:'sel',o:list(['Intrusion','Incendie','Technique','Agression','Fausse alarme']),pair:{k:'alarm',l:'Déclenchement',t:'datetime-local',req:1}},{k:'arrival',l:'Arrivée sur site',t:'datetime-local',pair:{k:'depart',l:'Départ du site',t:'datetime-local'}},{k:'find',l:'Constatations',t:'area',req:1},{k:'actions',l:'Actions menées',t:'area'},{k:'concl',l:'Conclusion',t:'area'},{k:'police',l:'Forces de l’ordre prévenues',t:'check'},{k:'photo',l:'Photo (facultatif)',t:'photo'}];
@@ -284,17 +356,28 @@ const misF=[{k:'type',l:'Type de mission',t:'sel',o:list(['Ronde','Gardiennage',
 function misForm(m){openForm(m?'Modifier la mission':'Nouvelle mission',misF,m||{type:'Ronde',siteId:S.sites[0]?.id,date:today,start:'20:00',end:'22:00',rec:'none'},o=>{const x=upsert('missions',o,m?.id),bad=[...conflicts(today,ymd(addD(new Date(),28)))].some(k=>k.startsWith(x.id+'~')),g=agent(x.agentId);
   return bad?'Enregistré – attention : chevauchement d’horaires pour cet agent':g.name&&cardState(g)==='expirée'?'Enregistré – attention : carte CNAPS de l’agent expirée':''},m&&(()=>remove('missions',m.id)))}
 const cliF=[{k:'name',l:'Raison sociale',req:1},{k:'contact',l:'Contact'},{k:'email',l:'E-mail pour l’envoi des rapports',t:'email'},{k:'rate',l:'Tarif horaire HT (€)',t:'num',pair:{k:'fee',l:'Forfait intervention HT (€)',t:'num'}},{k:'majNuit',l:'Majoration nuit 21 h–6 h (%)',t:'num',pair:{k:'majDim',l:'Majoration dimanche (%)',t:'num'}}];
-const siteF=[{k:'clientId',l:'Client',t:'sel',o:cliO},{k:'name',l:'Nom du site',req:1},{k:'address',l:'Adresse'},{k:'access',l:'Moyens d’accès (clés, badges, codes)',t:'area'},{k:'rules',l:'Consignes',t:'area'},{k:'points',l:'Points de contrôle de ronde (un par ligne)',t:'area'},{k:'lat',l:'Latitude',t:'num',pair:{k:'lng',l:'Longitude',t:'num'}}];
+const parO=()=>[['','—'],...S.partners.map(p=>[p.id,`${p.name}${p.kind?' ('+p.kind+')':''}`])];
+const siteF=[{k:'clientId',l:'Client',t:'sel',o:cliO,pair:{k:'name',l:'Nom du site',req:1}},{k:'teletrans',l:'N° télétransmetteur (plusieurs : séparés par des virgules)',pair:{k:'stype',l:'Type de site',t:'sel',o:list(['','Entrepôt / logistique','Bureaux','Commerce','Industrie','Santé','Résidence / copropriété','Chantier','Établissement scolaire','Parking','Autre'])}},{k:'address',l:'Adresse'},{k:'lat',l:'Latitude',t:'num',pair:{k:'lng',l:'Longitude',t:'num'}},
+  {k:'access',l:'Moyens d’accès (clés, badges, codes)',t:'area'},{k:'issues',l:'Informations d’issues',t:'area'},{k:'rondeExt',l:'Ronde extérieure',t:'check',pair:{k:'rondeInt',l:'Ronde intérieure (moyen d’accès obligatoire)',t:'check'}},{k:'rules',l:'Consignes d’intervention',t:'area'},{k:'points',l:'Points de contrôle de ronde (un par ligne)',t:'area'},
+  {k:'maxArrival',l:'Délai maximal d’arrivée (min)',t:'num',pair:{k:'perimeter',l:'Périmètre de détection (m)',t:'sel',o:()=>[['500','500 m'],['750','750 m'],['1000','1 000 m']]}},
+  {k:'contacts',l:'Contacts du site : un par ligne « Nom | Téléphone | E-mail | oui » (oui = reçoit les rapports)',t:'area'},
+  {k:'r_inst',l:'Installateur',t:'sel',o:parO,pair:{k:'r_inst_rep',l:'reçoit les rapports',t:'check'}},{k:'r_tls',l:'Télésurveilleur (TLS)',t:'sel',o:parO,pair:{k:'r_tls_rep',l:'reçoit les rapports',t:'check'}},{k:'r_guard',l:'Gardiennage responsable',t:'sel',o:parO,pair:{k:'r_guard_rep',l:'reçoit les rapports',t:'check'}},{k:'r_client',l:'Client final',t:'sel',o:parO,pair:{k:'r_client_rep',l:'reçoit les rapports',t:'check'}},
+  {k:'clientCode',l:'Code client',pair:{k:'orderRef',l:'Réf. commande site'}},{k:'tags',l:'Étiquettes (séparées par des virgules)',pair:{k:'groupName',l:'Groupe de sites'}},{k:'notes',l:'Notes',t:'area'},{k:'newDocs',l:'Ajouter des photos de reconnaissance',t:'photos'}];
+function siteData(s){const r=s.roles||{},o={...s,perimeter:String(s.perimeter||500)};for(const k in ROLEN){o['r_'+k]=r[k]?.id||'';o['r_'+k+'_rep']=!!r[k]?.rep}return o}
+async function siteSave(o,prev){const roles={};for(const k in ROLEN){if(o['r_'+k])roles[k]={id:o['r_'+k],rep:!!o['r_'+k+'_rep']};delete o['r_'+k];delete o['r_'+k+'_rep']}o.roles=roles;
+  const docs=[...(Array.isArray(prev?.docs)?prev.docs:[]),...(o.newDocs||[])].slice(-6);delete o.newDocs;o.docs=docs;o.perimeter=+o.perimeter||500;if(o.maxArrival==='')o.maxArrival='';return o}
+const parF=[{k:'name',l:'Société',req:1,pair:{k:'kind',l:'Rôle habituel',t:'sel',o:list(['Installateur','Télésurveilleur (TLS)','Gardiennage','Client final','Autre'])}},{k:'email',l:'E-mail (rapports)',t:'email',pair:{k:'phone',l:'Téléphone',t:'tel'}}];
 const agF=[{k:'name',l:'Nom',req:1,pair:{k:'phone',l:'Téléphone',t:'tel'}},{k:'card',l:'N° de carte professionnelle CNAPS',pair:{k:'cardExp',l:'Expiration de la carte',t:'date'}},{k:'quals',l:'Qualifications (SSIAP, cynophile…)'}];
 
 /* ---------- détails ---------- */
-function mailText(r){const s=site(r.siteId),c=client(s.clientId);return `À : ${c.email||''}\nObjet : Rapport d’intervention – ${s.name||''} – ${fDT(r.alarm)}\n\nBonjour,\n\nVeuillez trouver ci-dessous le rapport d’intervention sur alarme.\n\nSite : ${s.name||''}, ${s.address||''}\nType d’alarme : ${r.kind}\nDéclenchement : ${fDT(r.alarm)}\nArrivée sur site : ${fDT(r.arrival)}${delay(r)!=null?` (délai ${delay(r)} min)`:''}\nDépart : ${fDT(r.depart)}\nAgent : ${agent(r.agentId).name||''}\n\nConstatations :\n${r.find||''}\n\nActions menées :\n${r.actions||''}\n\nConclusion :\n${r.concl||''}\n\nForces de l’ordre prévenues : ${r.police?'oui':'non'}\n\nCordialement,\nCefia Sécurité – PC sécurité`}
+function mailText(r){const s=site(r.siteId),c=client(s.clientId);return `À : ${recipients(r.siteId).join(', ')}\nObjet : Rapport d’intervention – ${s.name||''} – ${fDT(r.alarm)}\n\nBonjour,\n\nVeuillez trouver ci-dessous le rapport d’intervention sur alarme.\n\nSite : ${s.name||''}, ${s.address||''}\nType d’alarme : ${r.kind}\nDéclenchement : ${fDT(r.alarm)}\nArrivée sur site : ${fDT(r.arrival)}${delay(r)!=null?` (délai ${delay(r)} min)`:''}\nDépart : ${fDT(r.depart)}\nAgent : ${agent(r.agentId).name||''}\n\nConstatations :\n${r.find||''}\n\nActions menées :\n${r.actions||''}\n\nConclusion :\n${r.concl||''}\n\nForces de l’ordre prévenues : ${r.police?'oui':'non'}\n\nCordialement,\nCefia Sécurité – PC sécurité`}
+function mailtoRep(r){const t=mailText(r).split('\n'),subj=t[1].replace(/^Objet : /,''),body=t.slice(3).join('\n');return `mailto:${recipients(r.siteId).join(',')}?subject=${encodeURIComponent(subj)}&body=${encodeURIComponent(body)}`}
 function viewRep(r){if(!r.id)return;
   $('#dlg').innerHTML=`<div class="acts"><h2>${esc(r.kind)} · ${esc(site(r.siteId).name||'')}</h2><span class="sp"></span><span class="chip ${repCls(r.status)}">${esc(r.status)}</span></div>
   <dl><dt>Client</dt><dd>${esc(client(site(r.siteId).clientId).name||'–')}</dd><dt>Déclenchement</dt><dd>${esc(fDT(r.alarm))}</dd><dt>Arrivée</dt><dd>${esc(fDT(r.arrival))}${delay(r)!=null?` · délai ${delay(r)} min`:''}</dd><dt>Départ</dt><dd>${esc(fDT(r.depart))}</dd><dt>Agent</dt><dd>${esc(agent(r.agentId).name||'')}</dd><dt>Constatations</dt><dd>${esc(r.find)}</dd><dt>Actions</dt><dd>${esc(r.actions||'–')}</dd><dt>Conclusion</dt><dd>${esc(r.concl||'–')}</dd><dt>Forces de l’ordre</dt><dd>${r.police?'Prévenues':'Non'}</dd></dl>
   ${r.photo?`<img class="ph" src="${esc(r.photo)}" alt="Photo jointe">`:''}
   ${isA()?`<h3 style="margin-top:16px">Envoi au client</h3><pre class="mail">${esc(mailText(r))}</pre>`:''}
-  <div class="acts">${canW()&&mine(r)&&(isA()||r.status!=='envoyé')?`<button class="btn ghost" data-act="editRep" data-id="${esc(r.id)}">Modifier</button>`:''}${isA()&&!isNative?`<button class="btn ghost" data-act="pdfRep" data-id="${esc(r.id)}">PDF</button>`:''}${!isA()&&mine(r)&&r.status==='brouillon'?`<button class="btn ghost" data-act="submitRep" data-id="${esc(r.id)}">Soumettre pour validation</button>`:''}<span class="sp"></span><button class="btn ghost" data-act="close">Fermer</button>${isA()&&r.status!=='envoyé'?`<button class="btn" data-act="sendRep" data-id="${esc(r.id)}">Valider : copier le mail et marquer envoyé</button>`:''}</div>${!isA()&&r.status!=='envoyé'?'<p class="meta">Le rapport sera vérifié puis envoyé au client par l’exploitation.</p>':''}`;
+  <div class="acts">${canW()&&mine(r)&&(isA()||r.status!=='envoyé')?`<button class="btn ghost" data-act="editRep" data-id="${esc(r.id)}">Modifier</button>`:''}${isA()&&!isNative?`<button class="btn ghost" data-act="pdfRep" data-id="${esc(r.id)}">PDF</button>`:''}${!isA()&&mine(r)&&r.status==='brouillon'?`<button class="btn ghost" data-act="submitRep" data-id="${esc(r.id)}">Soumettre pour validation</button>`:''}<span class="sp"></span><button class="btn ghost" data-act="close">Fermer</button>${isA()&&!isNative?`<a class="btn ghost" style="display:inline-flex;align-items:center;text-decoration:none" href="${esc(mailtoRep(r))}">Ouvrir dans la messagerie</a>`:''}${isA()&&r.status!=='envoyé'?`<button class="btn" data-act="sendRep" data-id="${esc(r.id)}">Valider : copier le mail et marquer envoyé</button>`:''}</div>${!isA()&&r.status!=='envoyé'?'<p class="meta">Le rapport sera vérifié puis envoyé au client par l’exploitation.</p>':''}`;
   open()}
 function viewOcc(key){const date=key.split('~')[1],o=occurrences(date,date).find(x=>x.key===key);if(!o)return;const st=live(o),s=site(o.m.siteId),own=isA()||o.m.agentId===myAgent,pl=o.m.type==='Ronde'?pts(s):[],d=S.done[key]||{};
   $('#dlg').innerHTML=`<div class="acts"><h2>${esc(o.m.type)} · ${esc(s.name||'')}</h2><span class="sp"></span>${chip(st)}</div>
@@ -327,10 +410,11 @@ async function setOcc(key,st){const[id,date]=key.split('~'),m=by(S.missions,id),
   render();toast(st==='en cours'?'Mission démarrée':st==='terminée'?'Mission terminée':'Mission rouverte');scheduleReminders()}
 const routes=Object.keys(V);
 function render(){if($('#app').hidden)return;today=ymd(new Date());month=today.slice(0,7);
-  const STAFF=['clients'],BOSS=['facturation','utilisateurs'];let r=routes.includes(location.hash.slice(1))?location.hash.slice(1):'tableau';
+  const STAFF=['clients','carte'],BOSS=['facturation','utilisateurs'];let r=routes.includes(location.hash.slice(1))?location.hash.slice(1):'tableau';
   if((!isA()&&STAFF.includes(r))||(!isBoss()&&BOSS.includes(r)))r='tableau';
   for(const a of document.querySelectorAll('nav a')){const h=a.getAttribute('href').slice(1);a.toggleAttribute('aria-current',h===r);a.hidden=(!isA()&&STAFF.includes(h))||(!isBoss()&&BOSS.includes(h))}
-  $('#sosBtn').hidden=ROLE!=='agent';sosBar();updNet();$('#view').innerHTML=V[r]()}
+  $('#sosBtn').hidden=ROLE!=='agent';sosBar();updNet();
+  if(r==='carte'&&onMap&&$('#map')){drawMap();return}onMap=r==='carte';$('#view').innerHTML=V[r]();if(onMap)drawMap()}
 function soft(){const a=document.activeElement;if(a&&a.closest&&a.closest('#view')&&a.matches('input,select,textarea')){pending=true;return}render()}
 const acts={
   close,logout:async()=>{try{await sb.auth.signOut()}catch(e){}localStorage.removeItem(CACHE);location.reload()},
@@ -342,7 +426,7 @@ const acts={
   pt:v=>{const[k,i]=v.split('#'),d={...(S.done[k]||{key:k,missionId:k.split('~')[0],date:k.split('~')[1],st:'en cours'})};d.pts={...(d.pts||{}),[i]:Date.now()};putOcc(d);viewOcc(k);soft();toast('Point de contrôle enregistré')},
   wk:n=>{F.week=+n?ymd(addD(D(F.week),+n)):monday(today);render()},
   newCli:()=>openForm('Nouveau client',cliF,{rate:25,fee:90,majNuit:10,majDim:25},o=>{upsert('clients',o)}),editCli:id=>openForm('Modifier le client',cliF,by(S.clients,id),o=>{upsert('clients',o,id)},()=>{remove('clients',id);S.sites=S.sites.filter(s=>s.clientId!==id)}),
-  newSite:()=>{if(!S.clients.length)return toast('Créez d’abord un client');openForm('Nouveau site',siteF,{clientId:S.clients[0].id},o=>{upsert('sites',o)})},editSite:id=>openForm('Modifier le site',siteF,by(S.sites,id),o=>{upsert('sites',o,id)},()=>remove('sites',id)),
+  newSite:()=>{if(!S.clients.length)return toast('Créez d’abord un client');openForm('Nouveau site',siteF,siteData({clientId:S.clients[0].id,perimeter:500}),async o=>{upsert('sites',await siteSave(o,null))})},editSite:id=>{const s=by(S.sites,id);openForm('Modifier le site',siteF,siteData(s),async o=>{upsert('sites',await siteSave(o,s),id)},()=>remove('sites',id))},
   sitePos:async id=>{toast('Localisation…');const p=await getPos();if(!p)return toast('Position indisponible : autorisez la localisation');upsert('sites',{lat:p.lat,lng:p.lng},id);render();toast('Position du site enregistrée')},
   newAg:()=>openForm('Nouvel agent',agF,{},o=>{upsert('agents',o)}),editAg:id=>openForm('Modifier l’agent',agF,by(S.agents,id),o=>{upsert('agents',o,id)},()=>remove('agents',id)),
   fdel:()=>{if(!onDel)return;const b=$('[data-act=fdel]');if(b.dataset.sure){onDel();close();render();toast('Supprimé')}else{b.dataset.sure=1;b.textContent='Confirmer la suppression'}},
@@ -357,6 +441,16 @@ const acts={
   sosGo:async()=>{close();toast('Alerte en cours d’envoi…');const p=await getPos();upsert('alerts',{agentId:myAgent||'',ts:Date.now(),lat:p?p.lat:'',lng:p?p.lng:'',kind:'PTI'});
     if(myAgent)upsert('logs',{siteId:'',agentId:myAgent,ts:Date.now(),cat:'Anomalie',text:'Alerte PTI déclenchée par l’agent.',lat:p?p.lat:'',lng:p?p.lng:''});
     toast(navigator.onLine?'Alerte envoyée au PC sécurité':`Pas de réseau : l’alerte partira dès le retour du réseau.${CFG.PC_TEL?' Appelez le PC : '+CFG.PC_TEL:''}`)},
+  viewInt,newInt:k=>{if(!S.sites.length)return toast('Créez d’abord un site');openForm(k==='alarme'?'Lancer une intervention sur alarme':'Planifier une intervention technique',intF(k),{kind:k,siteId:S.sites[0].id,motif:(k==='alarme'?MOTIFS:MOTIFS_T)[0],[k==='alarme'?'alarmAt':'plannedAt']:nowLocal(),agentId:''},o=>{o.kind=k;o.status=o.agentId?'affectee':'non_affectee';if(o.agentId)o.assignedAt=Date.now();const x=upsert('interventions',o);return o.agentId?'Intervention lancée et affectée':'Intervention lancée – à affecter'})},
+  assignInt:id=>{const i=by(S.interventions,id);openForm('Affecter l’intervention',[{k:'agentId',l:'Agent',t:'sel',o:agO}],{agentId:i.agentId||S.agents[0]?.id},o=>{upsert('interventions',{agentId:o.agentId,status:['non_affectee','affectee'].includes(i.status)?'affectee':i.status,assignedAt:Date.now()},id);intLog({...i,agentId:o.agentId},`affectée à ${agent(o.agentId).name||''}`);return 'Agent prévenu'})},
+  goInt:async id=>{const i=by(S.interventions,id);close();const p=await getPos();upsert('interventions',{status:'en_route',enRouteAt:Date.now()},id);intLog(i,'agent en route',p);render();toast('En route')},
+  onsiteInt:async id=>{const i=by(S.interventions,id),s=site(i.siteId);close();toast('Localisation…');const p=await getPos();const o={status:'sur_place',onSiteAt:Date.now(),lat:p?p.lat:'',lng:p?p.lng:''};if(!i.enRouteAt)o.enRouteAt=Date.now();upsert('interventions',o,id);
+    let extra='';if(p&&s.lat!==''&&s.lat!=null){const dm=Math.round(distM(p,{lat:+s.lat,lng:+s.lng}));if(dm>(+s.perimeter||500))extra=` – ATTENTION : position à ${dm} m du site`}intLog(i,`agent sur place (délai ${fmtMin(iArr({...i,...o}))})${extra}`,p);render();toast(extra?'Sur place – position éloignée du site signalée':'Arrivée sur place enregistrée')},
+  doneInt:id=>{const i=by(S.interventions,id);close();openForm('Rapport d’intervention',repF,{siteId:i.siteId,agentId:i.agentId||myAgent,kind:/Incendie/.test(i.motif)?'Incendie':/Agression/.test(i.motif)?'Agression':/Intrusion/.test(i.motif)?'Intrusion':'Technique',alarm:local(iStart(i)),arrival:i.onSiteAt?local(tms(i.onSiteAt)):nowLocal(),depart:nowLocal()},o=>{o.status=isA()?'brouillon':'à valider';o.interventionId=id;const r=upsert('reports',o);upsert('interventions',{status:'terminee',doneAt:Date.now(),reportId:r.id},id);intLog(i,'rapport rédigé, agent reparti');return 'Rapport enregistré'})},
+  closeInt:id=>{const i=by(S.interventions,id);upsert('interventions',{status:'cloturee',closedAt:Date.now()},id);intLog(i,'clôturée');close();render();toast('Intervention clôturée')},
+  cancelInt:id=>{const i=by(S.interventions,id);$('#dlg').innerHTML=`<h2>Annuler l’intervention n° ${esc(i.num||'')} ?</h2><p>Elle restera dans l’historique avec le statut « Annulée ».</p><div class="acts"><button class="btn ghost" data-act="close">Retour</button><span class="sp"></span><button class="btn sig" data-act="cancelIntGo" data-id="${esc(id)}">Annuler l’intervention</button></div>`;open()},
+  cancelIntGo:id=>{const i=by(S.interventions,id);upsert('interventions',{status:'annulee',closedAt:Date.now()},id);intLog(i,'annulée');close();render()},
+  newPar:()=>openForm('Nouvelle société partenaire',parF,{},o=>{upsert('partners',o)}),editPar:id=>openForm('Modifier la société',parF,by(S.partners,id),o=>{upsert('partners',o,id)},()=>remove('partners',id)),
   handleAlert:id=>{upsert('alerts',{handledBy:uid,handledAt:Date.now()},id);render();toast('Alerte prise en charge')}
 };
 document.addEventListener('click',e=>{const t=e.target.closest('[data-act]');if(t&&acts[t.dataset.act]){e.preventDefault();acts[t.dataset.act](t.dataset.id)}else if(e.target.id==='ov')close()});
@@ -367,7 +461,7 @@ document.addEventListener('change',async e=>{const k=e.target.dataset&&e.target.
 document.addEventListener('focusout',()=>{if(pending){pending=false;setTimeout(soft,0)}});
 window.addEventListener('hashchange',render);
 window.addEventListener('online',flush);window.addEventListener('offline',updNet);
-setInterval(flush,20000);setInterval(()=>{if($('#ov').hidden)soft()},60000);
+setInterval(flush,20000);setInterval(()=>{if($('#ov').hidden)soft()},30000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){flush();loadAll()}});
 
 /* ---------- connexion ---------- */
